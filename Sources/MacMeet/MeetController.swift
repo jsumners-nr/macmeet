@@ -174,22 +174,23 @@ final class MeetController: NSObject, ObservableObject {
   /// Mutes the microphone and/or turns off the camera on Meet's pre-join screen, if the matching
   /// setting is on. Unlike the shortcuts above, this clicks only a button that's currently on, so
   /// it always lands on muted/off even if Meet already remembered that state from a prior call.
-  func applyJoinPreferences() {
+  func applyJoinPreferences(skipIfInCall: Bool = false) {
     let app = AppController.shared
     guard app.muteMicrophoneOnJoin || app.turnOffCameraOnJoin else { return }
     webView.evaluateJavaScript(Self.joinPreferencesScript(
       muteMicrophone: app.muteMicrophoneOnJoin,
-      turnOffCamera: app.turnOffCameraOnJoin
+      turnOffCamera: app.turnOffCameraOnJoin,
+      skipIfInCall: skipIfInCall
     )) { result, error in
       if let error { DebugLog.write("Join preferences script failed: \(error.localizedDescription)") }
       if let result { DebugLog.write("Join preferences: \(result)") }
     }
   }
 
-  private static func joinPreferencesScript(muteMicrophone: Bool, turnOffCamera: Bool) -> String {
+  private static func joinPreferencesScript(muteMicrophone: Bool, turnOffCamera: Bool, skipIfInCall: Bool) -> String {
     let clicks = [
-      muteMicrophone ? "mic: click(/microphone/i, /^turn off/i)," : "",
-      turnOffCamera ? "camera: click(/camera/i, /^turn off/i)," : "",
+      muteMicrophone ? "mic: click('mic', /microphone/i, /^turn off/i)," : "",
+      turnOffCamera ? "camera: click('camera', /camera/i, /^turn off/i)," : "",
     ].joined()
     return """
     (() => {
@@ -209,7 +210,8 @@ final class MeetController: NSObject, ObservableObject {
         }
       };
 
-      const click = (labelPattern, actionPattern) => {
+      const click = (kind, labelPattern, actionPattern) => {
+        if (window.__macmeetUserChose?.[kind]) return { found: false, userChose: true, ariaLabel: null };
         const element = [...document.querySelectorAll('[aria-label]')].find((element) =>
           labelPattern.test(element.getAttribute('aria-label')) &&
           actionPattern.test(element.getAttribute('aria-label')) &&
@@ -218,6 +220,14 @@ final class MeetController: NSObject, ObservableObject {
         if (element) press(element);
         return { found: !!element, ariaLabel: element?.getAttribute('aria-label') ?? null };
       };
+
+      // Turning the camera on mid-call starts a new media stream too. Without this guard, that
+      // would re-run the preferences and mute the mic the user had just left on.
+      if (\(skipIfInCall) && [...document.querySelectorAll('[aria-label]')].some((element) =>
+        /^leave call/i.test(element.getAttribute('aria-label')) && element.getClientRects().length > 0
+      )) {
+        return JSON.stringify({ skipped: 'already in call' });
+      }
 
       return JSON.stringify({ \(clicks) candidates: candidates() });
     })();
@@ -388,7 +398,7 @@ extension MeetController: WKUIDelegate {
     _ webView: WKWebView,
     runJavaScriptAlertPanelWithMessage message: String,
     initiatedByFrame frame: WKFrameInfo,
-    completionHandler: @escaping @Sendable () -> Void
+    completionHandler: @escaping @MainActor @Sendable () -> Void
   ) {
     let alert = NSAlert()
     alert.messageText = message
